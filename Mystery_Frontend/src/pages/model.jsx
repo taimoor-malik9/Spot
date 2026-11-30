@@ -2312,6 +2312,11 @@ export default function ModelPage() {
     input.onchange = e => {
       const file = e.target.files[0];
       if (!file) return;
+      const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+      if (file.size > MAX_FILE_SIZE) {
+        showMsg('error', 'File exceeds the maximum allowed size.');
+        return;
+      }
       const reader = new FileReader();
       reader.onload = ev => {
         try {

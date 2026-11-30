@@ -70,7 +70,7 @@ class TestModuleG1Experiments(unittest.TestCase):
         else:
             self.assertIsNotNone(result["reason"])
             self.assertTrue(
-                "work time is" in result["reason"] or "staffing cannot go lower" in result["reason"],
+                "Staff-handled steps are only" in result["reason"] or "work time is" in result["reason"] or "staffing cannot go lower" in result["reason"],
                 f"Expected work time explanation in reason: {result['reason']}"
             )
             self.assertIsNotNone(result["realism"])

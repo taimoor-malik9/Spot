@@ -4,9 +4,28 @@ const mongoose = require('mongoose');
 // and ProcessInput/ScenarioInput (simulation engine) field-for-field.
 const ResourceSchema = new mongoose.Schema({
   id: { type: String, required: true },
-  name: { type: String, required: true },
+  name: {
+    type: String,
+    required: [true, 'Resource name cannot be blank or empty.'],
+    trim: true,
+    validate: {
+      validator: function (v) {
+        return typeof v === 'string' && v.trim().length > 0;
+      },
+      message: 'Resource name cannot be blank or empty.'
+    }
+  },
   type: { type: String, required: true, enum: ['staff', 'equipment', 'vehicle', 'facility'] },
-  quantity: { type: Number, required: true },
+  quantity: {
+    type: Number,
+    required: [true, 'Resource quantity must be a positive number (integer >= 1).'],
+    validate: {
+      validator: function (v) {
+        return typeof v === 'number' && Number.isInteger(v) && v >= 1;
+      },
+      message: 'Resource quantity must be a positive number (integer >= 1).'
+    }
+  },
   hours_per_day: { type: Number, default: null },
   working_days_per_month: { type: Number, default: null },
   monthly_salary: { type: Number, default: null },

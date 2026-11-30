@@ -185,9 +185,53 @@ function getProcessingMs(nodeId, simResults) {
   return Math.round(400 + ratio * 3100); // 400ms for fastest, 3500ms for slowest
 }
 
-function validateModel(elements, connections, resources, mode, arrivalRate) {
+export function getModelWarnings(elements, taskAssignments = {}) {
+  const simNodes = elements.filter(el => !VISUAL_ONLY_TYPES.has(el.type));
+  const warnings = [];
+
+  simNodes.forEach(n => {
+    if (n.type !== 'task' && n.type !== 'subprocess') return;
+    const d = n.data || {};
+    const origin = d.origin || n.origin || 'user';
+    const isStructural = origin === 'structural' || d.structural === true || n.structural === true;
+    if (isStructural) return; // Structural nodes: no warning
+
+    const taskLabel = d.label || n.label || n.id;
+    let hasResource = false;
+
+    const assignments = taskAssignments[n.id];
+    if (assignments && Object.keys(assignments).length > 0) {
+      if (Object.values(assignments).some(a => a && a.enabled)) {
+        hasResource = true;
+      }
+    } else {
+      if (d.resources && typeof d.resources === 'object') {
+        const keys = Object.keys(d.resources).filter(k => k && !k.startsWith('$') && !k.startsWith('_') && !k.startsWith('res_'));
+        if (keys.some(k => (parseInt(d.resources[k], 10) || 0) > 0 || (Number(d.resources[k]) || 0) > 0)) {
+          hasResource = true;
+        }
+      }
+      if (!hasResource && d.resource && typeof d.resource === 'string') {
+        const trimmed = d.resource.trim();
+        if (trimmed && !trimmed.startsWith('res_')) {
+          hasResource = true;
+        }
+      }
+    }
+
+    if (!hasResource) {
+      warnings.push(`${taskLabel} has no resource. That is fine if the customer does this step; otherwise assign staff or equipment so queues can form.`);
+    }
+  });
+
+  return warnings;
+}
+
+function validateModel(elements, connections, resources, mode, arrivalRate, taskAssignments = {}) {
   const simNodes = elements.filter(el => !VISUAL_ONLY_TYPES.has(el.type));
   const errors = [];
+  const warnings = getModelWarnings(elements, taskAssignments);
+  errors.warnings = warnings;
 
   if (arrivalRate == null || isNaN(arrivalRate) || arrivalRate <= 0) {
     errors.push({ title: 'Invalid Arrival Frequency', message: 'Arrival rate must be greater than zero.' });
@@ -206,17 +250,17 @@ function validateModel(elements, connections, resources, mode, arrivalRate) {
   const invalidResources = (resources || []).filter(r => {
     const q = r.quantity;
     if (q === '' || q == null) return true;
-    if (Number(q) <= 0) return true;
+    if (Number(q) < 1) return true;
     if (!Number.isInteger(Number(q))) return true;
     return false;
   });
   if (invalidResources.length > 0) {
-    errors.push({ title: 'Invalid Resource Quantity', message: `Resource quantities must be whole numbers greater than zero. Please fix or remove resources with 0 or decimal values.` });
+    errors.push({ title: 'Invalid Resource Quantity', message: `Resource quantity must be an integer >= 1.` });
   }
 
-  const selectedResources = (resources || []).filter(r => (parseInt(r.quantity, 10) || 0) > 0);
-  if (!selectedResources.length && invalidResources.length === 0) {
-    errors.push({ title: 'No Resources', message: 'Add at least one resource in the left sidebar.' });
+  const blankNameResources = (resources || []).filter(r => !String(r.name || r.displayName || r.id || '').trim());
+  if (blankNameResources.length > 0) {
+    errors.push({ title: 'Invalid Resource Name', message: 'Resource name cannot be blank.' });
   }
 
   // Pre-run check: task references a resource that is not set up
@@ -661,6 +705,7 @@ export default function SimulatePage() {
     setEditingResource(null);
   };
   const [validationErrors, setValidationErrors] = useState([]);
+  const [modelWarnings, setModelWarnings] = useState([]);
   const missingDurationNodeIds = useMemo(() => {
     const durationErr = validationErrors.find(e => e.isDurationError);
     if (!durationErr) return new Set();
@@ -902,8 +947,10 @@ export default function SimulatePage() {
   }, [engine]);
 
   const handleRun = useCallback(async () => {
-    const errs = validateModel(modelElements, connections, globalResources, simulationMode, arrivalRate);
+    const errs = validateModel(modelElements, connections, globalResources, simulationMode, arrivalRate, taskAssignments);
     setValidationErrors(errs);
+    const warns = errs.warnings || getModelWarnings(modelElements, taskAssignments);
+    setModelWarnings(warns);
     if (errs.length) return;
 
     setBackendRunning(true);
@@ -914,6 +961,26 @@ export default function SimulatePage() {
       const title = localStorage.getItem('spot:processTitle') || 'Untitled Process';
       const elementsToSave = modelElements.map(el => {
         if (el.type === 'task' || el.type === 'subprocess') {
+          const origin = el.data?.origin || el.origin || 'user';
+          const isStructural = origin === 'structural' || el.data?.structural === true || el.structural === true;
+          if (isStructural) {
+            // Structural nodes (origin 'structural'): never assign them a resource!
+            const normalized = normalizeRanges(el.data || {});
+            return {
+              ...el,
+              data: {
+                ...(el.data || {}),
+                ...normalized,
+                duration:      normalized.duration ?? null,
+                duration_min:  normalized.duration_min ?? null,
+                duration_max:  normalized.duration_max ?? null,
+                duration_unit: el.data?.duration_unit ?? durationUnit,
+                resource:      null,
+                resources:     {},
+              },
+            };
+          }
+
           const assignments = taskAssignments[el.id] || {};
 
           const resourcesDict = {};
@@ -988,6 +1055,9 @@ export default function SimulatePage() {
       }));
       elementsToSave.forEach(el => {
         if (el.type === 'task' || el.type === 'subprocess') {
+          const origin = el.data?.origin || el.origin || 'user';
+          const isStructural = origin === 'structural' || el.data?.structural === true || el.structural === true;
+          if (isStructural) return; // Structural nodes: never assign them a resource
           const r = el.data?.resource;
           if (r && !effectiveResources.find(gr => gr.displayName === r || gr.name === r || gr.id === r)) {
             effectiveResources.push({ id: r, name: r, displayName: r, quantity: 1 });
@@ -1024,6 +1094,9 @@ export default function SimulatePage() {
         : { mode: 'deep', duration_min: durationMin, duration_max: durationMax, duration_unit: durationUnit, total_instances: totalInstances, arrival_rate: arrivalRate, seed, replications };
 
       const res     = await runSimulation(processId, simConfig);
+      if (res?.warnings && Array.isArray(res.warnings) && res.warnings.length > 0) {
+        setModelWarnings(res.warnings);
+      }
       const results = res.results || res;
       results.mode  = simulationMode;
       results.arrival_rate = arrivalRate; // cases per minute — Results page uses it for capacity vs arrival
@@ -1091,8 +1164,15 @@ export default function SimulatePage() {
     }
   }, [location.search, modelElements, handleRun, navigate, location.pathname]);
 
-  const updateResourceQty = (id, val) =>
-    setGlobalResources(prev => prev.map(r => r.id === id ? { ...r, quantity: val } : r));
+  const updateResourceQty = (id, val) => {
+    if (val === '') {
+      setGlobalResources(prev => prev.map(r => r.id === id ? { ...r, quantity: '' } : r));
+      return;
+    }
+    const num = Number(val);
+    if (num < 1 || !Number.isInteger(num)) return; // Quantity must be an integer >= 1
+    setGlobalResources(prev => prev.map(r => r.id === id ? { ...r, quantity: num } : r));
+  };
 
   const deleteGlobalResource = (id) =>
     setGlobalResources(prev => prev.filter(r => r.id !== id));
@@ -1155,6 +1235,10 @@ export default function SimulatePage() {
   };
 
   const updateTaskProperty = (taskId, key, value) => {
+    // Negative values: always reject for every node in the UI input
+    if ((key === 'duration' || key === 'duration_min' || key === 'duration_max' || key === 'mean') && value !== '' && Number(value) < 0) {
+      return;
+    }
     let nextOrigin = null;
     setModelElements(prev => {
       const next = prev.map(el => {
@@ -1566,6 +1650,29 @@ export default function SimulatePage() {
         </div>
       )}
 
+      {/* ── Non-blocking Resource Warning Banner ── */}
+      {modelWarnings.length > 0 && !validationErrors.length && (
+        <div style={{ width: '100%', padding: '8px 12px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {modelWarnings.map((warn, i) => (
+            <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderRadius: 8, border: '1px solid #fde68a', background: '#fffbeb', padding: '10px 14px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <AlertCircle size={15} style={{ color: '#d97706', flexShrink: 0 }} />
+                <p style={{ margin: 0, fontSize: 13, color: '#92400e', fontWeight: 500 }}>
+                  {warn}
+                </p>
+              </div>
+              <button
+                onClick={() => setModelWarnings(prev => prev.filter((_, idx) => idx !== i))}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2 }}
+                aria-label="Dismiss warning"
+              >
+                <X size={14} style={{ color: '#b45309' }} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* ── Notification Banner ── */}
       {hasToast && !validationErrors.length && (
         <div style={{ width: '100%', padding: '8px 12px 0', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1685,7 +1792,12 @@ export default function SimulatePage() {
                       min="0.001"
                       step="any"
                       value={arrivalValue}
-                      onChange={e => setArrivalValue(e.target.value)}
+                      onChange={e => {
+                        const v = e.target.value;
+                        if (v === '' || Number(v) > 0) {
+                          setArrivalValue(v);
+                        }
+                      }}
                       placeholder="e.g. 10"
                       style={{
                         ...inputStyle,

@@ -1,5 +1,8 @@
 import unittest
-from fastapi import HTTPException
+try:
+    from fastapi import HTTPException
+except ImportError:
+    from api import HTTPException
 from simulation.financials import generate_financial_report, get_hourly_rate
 from api import validate_process
 

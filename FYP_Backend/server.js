@@ -238,13 +238,14 @@ app.post('/api/process', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('❌ Save error:', err.message);
         if (err.name === 'ValidationError') {
+            const firstMsg = Object.values(err.errors || {})[0]?.message || 'Validation failed: please check required process and resource fields.';
             return res.status(400).json({
-                error: 'Validation failed: please check required process and resource fields.',
+                error: firstMsg,
                 detail: err.message,
                 details: Object.values(err.errors || {}).map(e => e.message)
             });
         }
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }
@@ -334,7 +335,7 @@ app.get('/api/process', requireAuth, async (req, res) => {
 
         res.json(enriched);
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }
@@ -345,7 +346,7 @@ app.get('/api/process/:id', requireAuth, async (req, res) => {
         const process = await requireOwnedProcess(req, req.params.id);
         res.json(process);
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }
@@ -433,13 +434,14 @@ app.put('/api/process/:id', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('❌ Update process error:', err.message);
         if (err.name === 'ValidationError') {
+            const firstMsg = Object.values(err.errors || {})[0]?.message || 'Validation failed: please check required process and resource fields.';
             return res.status(400).json({
-                error: 'Validation failed: please check required process and resource fields.',
+                error: firstMsg,
                 detail: err.message,
                 details: Object.values(err.errors || {}).map(e => e.message)
             });
         }
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }
@@ -454,7 +456,7 @@ app.delete('/api/process/:id', requireAuth, async (req, res) => {
         await deleteRunsForProcess(processDoc._id, req.user._id);
         res.json({ message: 'Process deleted successfully' });
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         res.status(500).json({ error: err.message });
     }
 });
@@ -476,7 +478,7 @@ app.post('/api/process/:id/duplicate', requireAuth, async (req, res) => {
         await dup.save();
         res.status(201).json({ message: 'Process duplicated successfully', process: dup });
     } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }
@@ -491,13 +493,25 @@ app.post('/api/process/:id', requireAuth, async (req, res) => {
     try {
         const processDoc = await requireOwnedProcess(req, req.params.id);
 
-        const { validateProcessDurations } = require('./utils/durationRules');
+        const { validateProcessDurations, getTaskResourceWarnings } = require('./utils/durationRules');
         const durationCheck = validateProcessDurations(processDoc.nodes);
+        const resourceWarnings = getTaskResourceWarnings(processDoc.nodes);
         if (durationCheck.errors.length > 0) {
             const names = durationCheck.errors.map(e => `"${e.label}"`).join(', ');
+            const hasNegative = durationCheck.errors.some(e => e.message && e.message.includes('negative'));
+            const hasMinMax = durationCheck.errors.some(e => e.message && e.message.includes('cannot be greater than'));
+            let errMsg = 'Duration must be greater than zero.';
+            let detailMsg = `Duration must be greater than zero. These steps need a duration: ${names}. Set a duration for each step before simulating.`;
+            if (hasNegative) {
+                errMsg = 'Duration cannot be negative.';
+                detailMsg = durationCheck.errors.find(e => e.message && e.message.includes('negative'))?.message || detailMsg;
+            } else if (hasMinMax) {
+                errMsg = 'Invalid duration range.';
+                detailMsg = durationCheck.errors.find(e => e.message && e.message.includes('cannot be greater than'))?.message || detailMsg;
+            }
             return res.status(400).json({
-                error: 'Missing Task Duration',
-                detail: `These steps need a duration: ${names}. Set a duration for each step before simulating.`,
+                error: errMsg,
+                detail: detailMsg,
                 missingDurationTasks: durationCheck.errors
             });
         }
@@ -542,12 +556,26 @@ app.post('/api/process/:id', requireAuth, async (req, res) => {
         }
 
         const simConfig = req.body || {};
+        // Arrival rate validation: must be a number > 0. Reject negative and zero values.
+        if (simConfig.arrival_rate !== undefined && simConfig.arrival_rate !== null) {
+            const arrVal = Number(simConfig.arrival_rate);
+            if (isNaN(arrVal) || arrVal <= 0) {
+                return res.status(400).json({
+                    error: 'Invalid Arrival Rate',
+                    detail: 'Arrival rate must be greater than zero.'
+                });
+            }
+        }
+        const effectiveArrivalRate = simConfig.arrival_rate !== undefined && simConfig.arrival_rate !== null
+            ? Number(simConfig.arrival_rate)
+            : (Number(processDoc.simulationConfig?.arrival_rate) > 0 ? Number(processDoc.simulationConfig.arrival_rate) : 1.0);
+
         const payload = {
             process_json: processForSimulation(processDoc),
             config: {
                 mode: simConfig.mode || 'deep',
                 total_instances: simConfig.total_instances || 1000,
-                arrival_rate: Number(simConfig.arrival_rate) || 1.0,
+                arrival_rate: effectiveArrivalRate,
                 seed: simConfig.seed != null ? Number(simConfig.seed) : 42,
                 replications: simConfig.replications ? Number(simConfig.replications) : 1
             }
@@ -568,7 +596,16 @@ app.post('/api/process/:id', requireAuth, async (req, res) => {
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'No error body');
-            throw new Error(`Simulation engine error: ${response.status} - ${errorText}`);
+            let parsedDetail = null;
+            try {
+                const parsed = JSON.parse(errorText);
+                parsedDetail = parsed.detail || parsed.error;
+            } catch (_) {}
+            const err = new Error(parsedDetail || `Simulation engine error: ${response.status} - ${errorText}`);
+            if (response.status >= 400 && response.status < 500) {
+                err.status = 400;
+            }
+            throw err;
         }
 
         const realResults = await response.json();
@@ -594,12 +631,13 @@ app.post('/api/process/:id', requireAuth, async (req, res) => {
         console.log("✅ Simulation completed!");
         res.json({ 
             message: 'Simulation completed!', 
-            results: realResults 
+            results: realResults,
+            warnings: resourceWarnings
         });
 
     } catch (err) {
         console.error("❌ Simulation Error:", err.message);
-        if (err.status) return res.status(err.status).json({ error: err.message });
+        if (err.status) return res.status(err.status).json({ error: err.message, detail: err.message });
         const friendly = toFriendlyError(err);
         res.status(500).json({ error: friendly.userMessage, detail: friendly.detail });
     }

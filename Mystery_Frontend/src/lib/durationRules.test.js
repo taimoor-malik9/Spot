@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { validateDurationRules, normalizeRanges, isTaskType } from './durationRules.js';
+import { validateDurationRules, normalizeRanges, isTaskType, getTaskResourceWarnings } from './durationRules.js';
 import { shapeFrontendToBackend, shapeBackendToFrontend } from './apiService.js';
+import { validateBpmn } from './intake/validateBpmn.js';
+import { buildLinearFallbackDiagram } from './intake/deterministicNormalizer.js';
+import { specToBpmn } from './intake/specToBpmn.js';
 
 describe('Module D1b: Duration Rules Based on Activity Origin', () => {
 
@@ -208,6 +211,103 @@ describe('Module D1b: Duration Rules Based on Activity Origin', () => {
     assert.strictEqual(roundtripFrontend.elements[1].data.kept, true);
     assert.strictEqual(roundtripFrontend.elements[1].data.estimated, true);
     assert.strictEqual(roundtripFrontend.elements[2].data.origin, 'user');
+  });
+
+  it('9. User task with no resource: warning is produced', () => {
+    const nodes = [
+      { id: 't1', type: 'task', label: 'User Task A', origin: 'user', data: { duration: 5 } },
+    ];
+    const warnings = getTaskResourceWarnings(nodes);
+    assert.strictEqual(warnings.length, 1);
+    assert.strictEqual(warnings[0], 'User Task A has no resource. That is fine if the customer does this step; otherwise assign staff or equipment so queues can form.');
+  });
+
+  it('10. Inferred task with no resource: warning is produced', () => {
+    const nodes = [
+      { id: 't1', type: 'task', label: 'AI Suggested Step', origin: 'inferred', kept: true, data: { duration: 10 } },
+    ];
+    const warnings = getTaskResourceWarnings(nodes);
+    assert.strictEqual(warnings.length, 1);
+    assert.strictEqual(warnings[0], 'AI Suggested Step has no resource. That is fine if the customer does this step; otherwise assign staff or equipment so queues can form.');
+  });
+
+  it('11. Structural task with no resource: passes with no warning', () => {
+    const nodes = [
+      { id: 't_struct', type: 'task', label: 'Complete Process', origin: 'structural', data: { duration: 0, origin: 'structural' } },
+    ];
+    const warnings = getTaskResourceWarnings(nodes);
+    assert.strictEqual(warnings.length, 0);
+  });
+
+  it('12. Task with valid resource produces no warning', () => {
+    const nodes = [
+      { id: 't1', type: 'task', label: 'Task A', origin: 'user', data: { duration: 5, resource: 'Staff', resources: { Staff: 1 } } },
+    ];
+    const warnings = getTaskResourceWarnings(nodes);
+    assert.strictEqual(warnings.length, 0);
+  });
+
+  it('13. Exact customer roles: no resource assigned, no entry in pool, cost is 0', () => {
+    const customerRoles = ['customer', 'patient', 'client', 'shopper', 'buyer', 'guest', ' CUSTOMER ', 'Patient'];
+    customerRoles.forEach((role) => {
+      const diag = {
+        nodes: [
+          { id: 'start', type: 'start-event', data: { label: 'Start' } },
+          { id: 't1', type: 'task', lane: role, data: { label: `Step in ${role}`, duration: 5 } },
+          { id: 'end', type: 'end-event', data: { label: 'End' } },
+        ],
+        edges: [
+          { id: 'e1', source: 'start', target: 't1' },
+          { id: 'e2', source: 't1', target: 'end' },
+        ],
+        resources: [{ id: role, name: role, quantity: 1 }],
+      };
+      const val = validateBpmn(diag);
+      const task = val.repaired.nodes.find((n) => n.id === 't1');
+      assert.strictEqual(task.data.resource, null, `Resource must be null for ${role}`);
+      assert.deepStrictEqual(task.data.resources, {}, `Resources must be empty for ${role}`);
+      assert.strictEqual(task.data.cost, 0, `Cost must be 0 for ${role}`);
+      assert.strictEqual(task.data.duration, 5, `Duration must be preserved for ${role}`);
+      const inPool = val.repaired.resources.some((r) => r.name.trim().toLowerCase() === role.trim().toLowerCase());
+      assert.strictEqual(inPool, false, `Role ${role} must not be in resource pool`);
+    });
+  });
+
+  it('14. Substring roles: Customer Service Representative, Customer Support, Patient Care Coordinator treated as staff', () => {
+    const staffRoles = ['Customer Service Representative', 'Customer Support', 'Patient Care Coordinator'];
+    staffRoles.forEach((role) => {
+      const fallback = buildLinearFallbackDiagram('Process', [
+        { label: `Step by ${role}`, role, duration: 10 },
+      ]);
+      const task = fallback.nodes.find((n) => n.type === 'task');
+      assert.strictEqual(task.data.resource, role, `Resource must be assigned for ${role}`);
+      assert.deepStrictEqual(task.data.resources, { [role]: 1 }, `Resources dict must contain ${role}`);
+      const inPool = fallback.resources.some((r) => r.name === role);
+      assert.strictEqual(inPool, true, `${role} must be in resource pool`);
+    });
+  });
+
+  it('15. AI-generated model with a Customer lane yields no Customer resource and zero customer cost', () => {
+    const spec = {
+      process_name: 'Customer Retail Purchase',
+      participants: {
+        internal_roles: [{ name: 'Customer' }, { name: 'Cashier' }],
+      },
+      activities: [
+        { name: 'Browse and select goods', performer_role: 'Customer', duration: 15 },
+        { name: 'Scan and payment', performer_role: 'Cashier', duration: 3 },
+      ],
+      triggers: [{ name: 'Shopper enters' }],
+    };
+    const diag = specToBpmn(spec);
+    const hasCustomerResource = diag.resources.some((r) => r.name.toLowerCase() === 'customer');
+    assert.strictEqual(hasCustomerResource, false, 'No Customer resource in resource pool');
+    const customerTask = diag.nodes.find((n) => n.lane === 'Customer' && n.type === 'task');
+    assert.ok(customerTask, 'Customer task must exist');
+    assert.strictEqual(customerTask.data.resource, null, 'Customer task has no resource');
+    assert.deepStrictEqual(customerTask.data.resources, {}, 'Customer task resources dict is empty');
+    assert.strictEqual(customerTask.data.cost, 0, 'Customer task cost is 0');
+    assert.strictEqual(customerTask.data.duration, 15, 'Customer task duration is preserved');
   });
 
 });

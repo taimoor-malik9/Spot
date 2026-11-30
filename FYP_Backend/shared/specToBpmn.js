@@ -559,18 +559,26 @@ export function specToBpmn(rawSpec, options = {}) {
       : (isExtWait || isTimerWait(act.name) ? 'hours' : null);
     const durationSource = hasStatedDuration ? 'stated' : (isExtWait ? 'assumed' : null);
 
-    const taskResources = { [actLane]: 1 };
-    if (Array.isArray(act.secondary_roles)) {
+    const CUSTOMER_ROLES = new Set(['customer', 'patient', 'client', 'shopper', 'buyer', 'guest']);
+    const isCustomerRole = (role) => CUSTOMER_ROLES.has(String(role || '').trim().toLowerCase());
+
+    const isCust = isCustomerRole(actLane);
+    const taskResources = isCust ? {} : { [actLane]: 1 };
+    if (!isCust && Array.isArray(act.secondary_roles)) {
       act.secondary_roles.forEach((r) => {
         const cleanR = resolveLane(r);
-        taskResources[cleanR] = 1;
+        if (!isCustomerRole(cleanR)) {
+          taskResources[cleanR] = 1;
+        }
       });
     }
-    internalRoles.forEach((r) => {
-      if (r.name.toLowerCase() !== actLane.toLowerCase() && actNameLower.includes(r.name.toLowerCase())) {
-        taskResources[r.name] = 1;
-      }
-    });
+    if (!isCust) {
+      internalRoles.forEach((r) => {
+        if (!isCustomerRole(r.name) && r.name.toLowerCase() !== actLane.toLowerCase() && actNameLower.includes(r.name.toLowerCase())) {
+          taskResources[r.name] = 1;
+        }
+      });
+    }
 
     const taskNode = {
       id: actId,
@@ -589,8 +597,8 @@ export function specToBpmn(rawSpec, options = {}) {
         duration_unit: durationUnit,
         duration_source: durationSource,
         estimated: !hasStatedDuration && isExtWait,
-        cost: act.cost != null ? Number(act.cost) : null,
-        resource: actLane,
+        cost: isCust ? 0 : (act.cost != null ? Number(act.cost) : null),
+        resource: isCust ? null : actLane,
         resources: taskResources,
         origin: 'stated',
       },
@@ -1077,9 +1085,13 @@ export function specToBpmn(rawSpec, options = {}) {
     });
   }
 
-  // Ensure all active lane roles are in resources
+  // Ensure all active lane roles are in resources (skipping customer roles)
+  const CUSTOMER_ROLES = new Set(['customer', 'patient', 'client', 'shopper', 'buyer', 'guest']);
+  const isCustomerRole = (role) => CUSTOMER_ROLES.has(String(role || '').trim().toLowerCase());
+
   const existingResourceNames = new Set(resources.map((r) => r.name.toLowerCase()));
   activeLanes.forEach((laneName) => {
+    if (isCustomerRole(laneName)) return;
     if (!existingResourceNames.has(laneName)) {
       const matchRole = internalRoles.find((r) => r.name.toLowerCase() === laneName);
       const roleName = matchRole ? matchRole.name : laneName.charAt(0).toUpperCase() + laneName.slice(1);
@@ -1098,12 +1110,14 @@ export function specToBpmn(rawSpec, options = {}) {
     }
   });
 
+  const finalResources = resources.filter((r) => !isCustomerRole(r.name || r.id));
+
   return {
     type: 'diagram',
     summary: `${spec.goals_or_issues?.[0] || 'Generated process model'} with ${1 + confirmedSecondaryTriggers.length} flow(s) and ${activities.length} activity(ies).`,
     nodes: finalNodes,
     edges,
-    resources,
+    resources: finalResources,
   };
 }
 

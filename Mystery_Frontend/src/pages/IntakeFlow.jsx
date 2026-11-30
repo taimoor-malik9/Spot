@@ -1316,6 +1316,7 @@ export default function IntakeFlow({
               >
                 <textarea
                   value={description}
+                  maxLength={2000}
                   onChange={(e) => updateGuided({ flowText: e.target.value })}
                   placeholder={t('placeholder', intakeLanguage, user?.businessType)}
                   rows={4}
@@ -1335,6 +1336,11 @@ export default function IntakeFlow({
                   }}
                 />
               </div>
+              {description && description.length >= 2000 && (
+                <div style={{ color: '#dc2626', fontSize: 12, marginTop: 4, fontWeight: 500 }}>
+                  Description cannot exceed 2000 characters.
+                </div>
+              )}
 
               {/* Starter example chips */}
               {!rawDiagram && !loading && (
@@ -1368,7 +1374,7 @@ export default function IntakeFlow({
             {!rawDiagram && !loading && (
               <button
                 onClick={() => handleGenerate(description)}
-                disabled={!description.trim() || loading}
+                disabled={!description.trim() || description.length > 2000 || loading}
                 style={{
                   width: '100%',
                   display: 'flex',
@@ -1378,11 +1384,11 @@ export default function IntakeFlow({
                   padding: '10px 0',
                   borderRadius: 10,
                   border: 'none',
-                  cursor: !description.trim() ? 'not-allowed' : 'pointer',
-                  background: !description.trim()
+                  cursor: !description.trim() || description.length > 2000 ? 'not-allowed' : 'pointer',
+                  background: !description.trim() || description.length > 2000
                     ? '#e0e7ff'
                     : 'linear-gradient(135deg, #4f46e5, #7c3aed)',
-                  color: !description.trim() ? '#a5b4fc' : '#fff',
+                  color: !description.trim() || description.length > 2000 ? '#a5b4fc' : '#fff',
                   fontSize: 13,
                   fontWeight: 600,
                   boxShadow: !description.trim() ? 'none' : '0 2px 8px rgba(99,102,241,0.25)',

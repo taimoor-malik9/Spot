@@ -1137,8 +1137,23 @@ export function validateBpmn(rawDiagram, options = {}) {
   });
 
   // 13. Resource Assignment and Quantity Checks (Rule 14)
+  const CUSTOMER_ROLES = new Set(['customer', 'patient', 'client', 'shopper', 'buyer', 'guest']);
+  const isCustomerRole = (role) => CUSTOMER_ROLES.has(String(role || '').trim().toLowerCase());
+
   modelNodes.forEach((n) => {
     if (!isTask(n.type)) return;
+    const laneOrRole = n.lane || n.data?.lane || n.data?.role || n.role;
+    if (isCustomerRole(laneOrRole)) {
+      if (n.data) {
+        n.data.resource = null;
+        n.data.resources = {};
+        n.data.cost = 0;
+      }
+      n.resource = null;
+      n.resources = {};
+      return;
+    }
+
     const res = n.data?.resource || n.resource || n.lane || n.data?.lane;
     const resObj = n.data?.resources || n.resources;
     const hasRes = Boolean(res) || (resObj && typeof resObj === 'object' && Object.keys(resObj).length > 0);
@@ -1156,6 +1171,9 @@ export function validateBpmn(rawDiagram, options = {}) {
   });
 
   if (Array.isArray(repaired.resources)) {
+    repaired.resources = repaired.resources.filter(
+      (r) => !isCustomerRole(r.name || r.displayName || r.id)
+    );
     repaired.resources.forEach((r) => {
       const q = r.quantity != null ? Number(r.quantity) : (r.count != null ? Number(r.count) : 1);
       if (Number.isNaN(q) || q < 1) {

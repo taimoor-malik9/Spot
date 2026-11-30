@@ -3,8 +3,28 @@ try:
     from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel
 except ImportError:
-    FastAPI = None
-    HTTPException = Exception
+    class FastAPI:
+        def __init__(self, *args, **kwargs):
+            pass
+        def post(self, *args, **kwargs):
+            return lambda fn: fn
+        def get(self, *args, **kwargs):
+            return lambda fn: fn
+        def put(self, *args, **kwargs):
+            return lambda fn: fn
+        def delete(self, *args, **kwargs):
+            return lambda fn: fn
+        def api_route(self, *args, **kwargs):
+            return lambda fn: fn
+        def add_middleware(self, *args, **kwargs):
+            pass
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: (lambda fn: fn)
+    class HTTPException(Exception):
+        def __init__(self, status_code: int = 400, detail: str = ""):
+            self.status_code = status_code
+            self.detail = detail
+            super().__init__(detail)
     CORSMiddleware = None
     class BaseModel:
         def __init__(self, **kwargs):
@@ -25,7 +45,10 @@ from simulation.results import compute_results
 from simulation.financials import generate_financial_report, calculate_profit_delta
 from simulation.experiments import run_experiment
 from simulation.resource_diff import compute_resource_changes, compute_task_changes, compute_all_changes
-import httpx
+try:
+    import httpx
+except ImportError:
+    httpx = None
 import os
 
 EXPRESS_URL = os.getenv("EXPRESS_URL", "")
@@ -123,59 +146,112 @@ def validate_process(process_json: dict):
     if not has_end:
         raise HTTPException(status_code=400, detail="Missing an End Event. Add one to your process diagram.")
 
+    # 1. Negative duration validation and min <= max for ALL nodes (gateways and events included)
+    for n in nodes:
+        data = n.get("data") if isinstance(n.get("data"), dict) else n
+        label = data.get("label") or n.get("label") or n.get("id")
+        for key in ("duration", "duration_min", "duration_max", "mean", "duration_mean"):
+            val = data.get(key)
+            if val is not None and val != "":
+                try:
+                    num_val = float(val)
+                    if num_val < 0:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Duration must be greater than zero. Node '{label}' has a negative {key}."
+                        )
+                except (ValueError, TypeError):
+                    pass
+
+        d_min = data.get("duration_min")
+        d_max = data.get("duration_max")
+        if d_min is not None and d_max is not None and d_min != "" and d_max != "":
+            try:
+                min_v = float(d_min)
+                max_v = float(d_max)
+                if min_v > max_v:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Minimum duration ({min_v}) cannot be greater than maximum duration ({max_v}) for step '{label}'."
+                    )
+            except (ValueError, TypeError):
+                pass
+
     missing_duration = []
-    invalid_range = []
 
     for n in sim_nodes:
-        if n["type"] not in _TASK_TYPES:
+        if n.get("type") not in _TASK_TYPES:
             continue
-        data = n.get("data") or n
+        data = n.get("data") if isinstance(n.get("data"), dict) else n
         origin = data.get("origin") or n.get("origin") or "user"
         kept = bool(data.get("kept") if "kept" in data else n.get("kept", False))
 
-        # Rule: origin structural is always exempt
-        if origin == "structural":
+        # Rule: origin structural is always exempt (allow zero or missing for structural nodes)
+        if origin == "structural" or bool(data.get("structural")) or bool(n.get("structural")):
             continue
 
         # Rule: origin inferred and not kept is zero-time and exempt from duration error
         if origin == "inferred" and not kept:
             continue
 
-        # Auto-normalize ranges: swap min/max if reversed, clamp to fixed duration if present
         d = data.get("duration")
-        d_min = data.get("duration_min")
         d_max = data.get("duration_max")
+        d_mean = data.get("mean") or data.get("duration_mean")
 
-        if d_min is not None and d_max is not None:
+        has_fixed = False
+        if d is not None and d != "":
             try:
-                min_v = float(d_min)
-                max_v = float(d_max)
-                if min_v > max_v:
-                    min_v, max_v = max_v, min_v
-                if d is not None:
-                    d_v = float(d)
-                    min_v = min(min_v, d_v)
-                    max_v = max(max_v, d_v)
-                data["duration_min"] = min_v
-                data["duration_max"] = max_v
+                has_fixed = float(d) > 0
             except (ValueError, TypeError):
                 pass
 
-        has_fixed = d is not None and float(d) > 0
-        has_range = data.get("duration_max") is not None and float(data["duration_max"]) > 0
+        has_range = False
+        if d_max is not None and d_max != "":
+            try:
+                has_range = float(d_max) > 0
+            except (ValueError, TypeError):
+                pass
 
-        if not has_fixed and not has_range:
-            missing_duration.append(data.get("label") or n.get("label") or n["id"])
+        has_mean = False
+        if d_mean is not None and d_mean != "":
+            try:
+                has_mean = float(d_mean) > 0
+            except (ValueError, TypeError):
+                pass
+
+        if not has_fixed and not has_range and not has_mean:
+            missing_duration.append(data.get("label") or n.get("label") or n.get("id"))
 
     if missing_duration:
         names = ", ".join(f'"{x}"' for x in missing_duration[:5])
         raise HTTPException(
             status_code=400,
-            detail=f"These tasks are missing durations: {names}. Set a duration for each task before simulating."
+            detail=f"Duration must be greater than zero. These tasks are missing durations: {names}. Set a duration for each task before simulating."
         )
 
-    # Check that any resource referenced by a task is set up in process_json['resources']
+    # Check resource pool quantity (integer >= 1) and name (cannot be blank)
     resources = process_json.get("resources", [])
+    for r in resources:
+        if isinstance(r, dict):
+            r_name = str(r.get("name") or r.get("displayName") or r.get("id") or "").strip()
+            if not r_name:
+                raise HTTPException(status_code=400, detail="Resource name cannot be blank.")
+            qty = r.get("quantity")
+            if qty is not None:
+                try:
+                    qty_f = float(qty)
+                    if qty_f < 1 or not qty_f.is_integer():
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Resource '{r_name}' quantity must be an integer >= 1."
+                        )
+                except (ValueError, TypeError):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Resource '{r_name}' quantity must be an integer >= 1."
+                    )
+
+    # Check that any resource referenced by a task is set up in process_json['resources']
     known_resources = set()
     for r in resources:
         if isinstance(r, dict):
@@ -186,10 +262,11 @@ def validate_process(process_json: dict):
         elif isinstance(r, str) and r.strip():
             known_resources.add(r.strip().lower())
 
+    warnings = []
     for n in sim_nodes:
         if n.get("type") not in _TASK_TYPES:
             continue
-        data = n.get("data") or n
+        data = n.get("data") if isinstance(n.get("data"), dict) else n
         task_label = data.get("label") or n.get("label") or n.get("id")
 
         res_candidates = []
@@ -198,7 +275,7 @@ def validate_process(process_json: dict):
             for k, qty in multi.items():
                 if k and not str(k).startswith("$") and not str(k).startswith("_"):
                     try:
-                        if int(qty) > 0:
+                        if float(qty) > 0:
                             res_candidates.append(str(k))
                     except (ValueError, TypeError):
                         res_candidates.append(str(k))
@@ -212,6 +289,13 @@ def validate_process(process_json: dict):
                     status_code=400,
                     detail=f"Task '{task_label}' uses '{r_name}', which isn't set up. Add it in Setup before simulating."
                 )
+
+        origin = data.get("origin") or n.get("origin") or "user"
+        is_structural = origin == "structural" or bool(data.get("structural")) or bool(n.get("structural"))
+        if not is_structural and len(res_candidates) == 0:
+            warnings.append(f"{task_label} has no resource. That is fine if the customer does this step; otherwise assign staff or equipment so queues can form.")
+
+    return warnings
     
 def find_start_node(process_json: dict) -> str:
     for n in process_json["nodes"]:
@@ -290,14 +374,23 @@ def _results_from_run(all_times, all_task_durations, all_task_wait_times,
 
 
 def _run_process(process_json: dict, config: dict) -> dict:
-    validate_process(process_json)
+    warnings = validate_process(process_json)
 
     graph = build_graph(process_json)
     start_node = find_start_node(process_json)
     resources_list = process_json.get("resources", [])
 
     mode         = config.get("mode", "deep")
-    arrival_rate = float(config.get("arrival_rate", 1.0))
+    raw_arrival  = config.get("arrival_rate")
+    if raw_arrival is not None:
+        try:
+            arrival_rate = float(raw_arrival)
+            if arrival_rate <= 0:
+                raise HTTPException(status_code=400, detail="Arrival rate must be greater than zero.")
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Arrival rate must be greater than zero.")
+    else:
+        arrival_rate = 1.0
 
     sim_duration = config.get("simulation_duration")
     time_unit    = config.get("time_unit", "minutes")
@@ -312,11 +405,13 @@ def _run_process(process_json: dict, config: dict) -> dict:
         result = run_single_pass(graph, start_node, resources_dict=resources_list)
         (all_times, all_task_durations, all_task_wait_times, all_resource_busy,
          task_arrival_times, task_queue_depths, total_sim_time, convergence_info) = _unpack_result(result)
-        return _results_from_run(
+        quick_results = _results_from_run(
             all_times, all_task_durations, all_task_wait_times,
             all_resource_busy, task_arrival_times, task_queue_depths,
             total_sim_time, convergence_info, resources_list
         )
+        quick_results["warnings"] = warnings
+        return quick_results
 
     seed = _parse_seed(config)
     replications = _parse_replications(config)
@@ -399,6 +494,7 @@ def _run_process(process_json: dict, config: dict) -> dict:
     results["replication_stats"] = build_replication_stats(
         cycle_means, wait_means, total_costs
     )
+    results["warnings"] = warnings
     return results
 
 

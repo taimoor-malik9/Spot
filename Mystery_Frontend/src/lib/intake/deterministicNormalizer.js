@@ -20,6 +20,9 @@ import { isMessageFlow } from './validateBpmn.js';
 import { stripTrailingPunctuation, areExternalPoolAliases } from './stepListHelper.js';
 export { areExternalPoolAliases };
 
+export const CUSTOMER_ROLES = new Set(['customer', 'patient', 'client', 'shopper', 'buyer', 'guest']);
+export const isCustomerRole = (role) => CUSTOMER_ROLES.has(String(role || '').trim().toLowerCase());
+
 // Global auto-fix log for debugging and automated assertions (never shown to the user)
 let autoFixLogs = [];
 
@@ -2826,6 +2829,9 @@ export function buildBpmnFromDraft(draft, options = {}) {
     const actLabel = act.label || act.name || `Step ${idx + 1}`;
     const actRole = act.role || act.lane || roles[0] || 'Staff';
     const duration = act.duration != null ? Number(act.duration) : (act.duration_min != null ? Number(act.duration_min) : 5);
+    const isCust = isCustomerRole(actRole);
+    const taskResource = isCust ? null : actRole;
+    const taskResources = isCust ? {} : { [actRole]: 1 };
 
     const taskNode = {
       id: actId,
@@ -2841,8 +2847,9 @@ export function buildBpmnFromDraft(draft, options = {}) {
         duration_unit: act.duration_unit || 'minutes',
         duration_min: act.duration_min != null ? Number(act.duration_min) : null,
         duration_max: act.duration_max != null ? Number(act.duration_max) : null,
-        resource: actRole,
-        resources: { [actRole]: 1 },
+        cost: isCust ? 0 : (act.cost != null ? Number(act.cost) : null),
+        resource: taskResource,
+        resources: taskResources,
       },
     };
     nodes.push(taskNode);
@@ -3082,7 +3089,7 @@ export function buildBpmnFromDraft(draft, options = {}) {
     type: 'diagram',
     nodes,
     edges,
-    resources: roles.map((r) => ({
+    resources: roles.filter((r) => !isCustomerRole(r)).map((r) => ({
       id: r,
       name: r,
       type: 'staff',
@@ -3188,7 +3195,7 @@ export function buildLinearFallbackDiagram(userDescription, extractedSteps = [],
   steps.forEach((step) => {
     const r = (typeof step === 'object' && step.role) ? step.role : 'Staff';
     rolesSet.add(r);
-    if (!isExternalRole(r)) {
+    if (!isExternalRole(r) && !isCustomerRole(r)) {
       staffRolesSet.add(r);
     }
   });
@@ -3251,11 +3258,13 @@ export function buildLinearFallbackDiagram(userDescription, extractedSteps = [],
       : (typeof step === 'object' && step.duration_min != null ? Number(step.duration_min) : 5);
     const durationUnit = (typeof step === 'object' && step.duration_unit) ? step.duration_unit : 'minutes';
 
+    const isCust = isCustomerRole(taskRole);
     const isExt = isExternalRole(taskRole);
-    const taskResource = isExt ? null : (step.resource || taskRole);
-    const taskResources = isExt
+    const taskResource = (isExt || isCust) ? null : (step.resource || taskRole);
+    const taskResources = (isExt || isCust)
       ? {}
       : (step.resources && Object.keys(step.resources).length > 0 ? step.resources : { [taskResource]: 1 });
+    const cost = isCust ? 0 : (step.cost != null ? Number(step.cost) : null);
 
     nodes.push({
       id: taskId,
@@ -3273,6 +3282,7 @@ export function buildLinearFallbackDiagram(userDescription, extractedSteps = [],
         duration_unit: durationUnit,
         duration_min: step.duration_min != null ? Number(step.duration_min) : null,
         duration_max: step.duration_max != null ? Number(step.duration_max) : null,
+        cost,
         resource: taskResource,
         resources: taskResources,
       },
@@ -3309,7 +3319,9 @@ export function buildLinearFallbackDiagram(userDescription, extractedSteps = [],
   });
 
   // Resources
-  const resources = Array.from(staffRolesSet).map((role) => {
+  const resources = Array.from(staffRolesSet)
+    .filter((role) => !isCustomerRole(role))
+    .map((role) => {
     const existing = inputResources.find(
       (r) => (r.name && r.name.toLowerCase() === role.toLowerCase()) || (r.id && r.id.toLowerCase() === role.toLowerCase())
     );
